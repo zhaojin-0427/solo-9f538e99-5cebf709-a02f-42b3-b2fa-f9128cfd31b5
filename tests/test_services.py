@@ -169,6 +169,115 @@ class ClaimBackfillTests(WorkflowTestBase):
         self.assertIn("recompute", actions)
 
 
+class ParallelRecordTests(WorkflowTestBase):
+    """同一对布样多笔正反比对：清单只重比最少笔数，锁定不误伤同向关系。"""
+
+    def _by_state(self, bid, state):
+        return [cid for cid, s in self.states(bid).items() if s == state]
+
+    def _direction(self, cid):
+        row = self.conn.execute(
+            "SELECT sl.code AS a, sd.code AS b FROM comparison c "
+            "JOIN sample sl ON sl.id=c.lighter_id "
+            "JOIN sample sd ON sd.id=c.darker_id WHERE c.id=?",
+            (cid,)).fetchone()
+        return (row["a"], row["b"])
+
+    def test_two_forward_three_back_list_minimal(self):
+        # A<B 两笔、B<A 三笔：最少重比 2 笔（删 A<B 方向），只列两笔 A<B
+        bid = self.make_batch(["A", "B"],
+                              ["A<B", "A<B", "B<A", "B<A", "B<A"])
+        listed = self._by_state(bid, svc.STATE_LISTED)
+        self.assertEqual(len(listed), 2)
+        self.assertTrue(all(self._direction(c) == ("A", "B") for c in listed))
+        self.assertEqual(len(self._by_state(bid, svc.STATE_ACTIVE)), 3)
+
+    def test_lock_one_forward_keeps_relation_lists_other_direction(self):
+        # 领走一笔 A<B 并按原方向回填后：
+        # A<B 方向已锁定 → 该深浅关系必须保留；另一笔 A<B 不能再留清单，
+        # 应改为重比 B<A 的三笔，色阶可正常排出 A 在 B 之前。
+        bid = self.make_batch(["A", "B"],
+                              ["A<B", "A<B", "B<A", "B<A", "B<A"])
+        listed = self._by_state(bid, svc.STATE_LISTED)
+        first = next(c for c in listed if self._direction(c) == ("A", "B"))
+        svc.claim(self.conn, bid, first, "阿英")
+        svc.backfill(self.conn, bid, first, "light")  # 原方向，A 更浅
+
+        self.assertEqual(self.states(bid)[first], svc.STATE_LOCKED)
+        # 同向另一笔必须离开清单，且同向关系不再被要求重比
+        for cid in self._by_state(bid, svc.STATE_LISTED):
+            self.assertNotEqual(self._direction(cid), ("A", "B"))
+        # 清单 = 三笔 B<A，成本 3；A<B 方向整体保留
+        listed_after = self._by_state(bid, svc.STATE_LISTED)
+        self.assertEqual([self._direction(c) for c in listed_after],
+                         [("B", "A")] * 3)
+        ordering, layers = svc.get_ordering(self.conn, bid)
+        self.assertIsNotNone(ordering)
+        self.assertEqual(ordering, ["A", "B"])
+        self.assertEqual(layers, [["A"], ["B"]])
+
+    def test_claim_backfill_unlock_refresh_each_step(self):
+        bid = self.make_batch(["A", "B"],
+                              ["A<B", "A<B", "B<A", "B<A", "B<A"])
+        cid = self._by_state(bid, svc.STATE_LISTED)[0]
+        svc.claim(self.conn, bid, cid, "阿英")
+        # 领单后在办笔退出候选，清单重算为剩余笔
+        self.assertNotIn(cid, self._by_state(bid, svc.STATE_LISTED))
+        svc.backfill(self.conn, bid, cid, "light")
+        locked_dir = self._direction(cid)
+        # 解锁后该笔回到重比流程，清单和色阶按新记录状态更新
+        svc.unlock(self.conn, bid, cid)
+        self.assertNotEqual(self.states(bid)[cid], svc.STATE_LOCKED)
+        self.assertIn(svc.STATE_LISTED, self.states(bid).values())
+        ordering, _ = svc.get_ordering(self.conn, bid)
+        self.assertIsNotNone(ordering)
+
+    def test_locked_cycle_only_when_locks_themselves_cycle(self):
+        # A<B 已锁定、B<A 已锁定 → 真实锁定 2-环：停发新单，指出 A→B→A。
+        bid = self.make_batch(["A", "B"], ["A<B", "B<A"])
+        ids = {}
+        for cid in self.states(bid):
+            ids[self._direction(cid)] = cid
+        self.conn.execute(
+            "UPDATE comparison SET state='locked' WHERE id IN (?, ?)",
+            (ids[("A", "B")], ids[("B", "A")]))
+        self.conn.commit()
+        svc.recompute(self.conn, bid)
+        batch = self.conn.execute(
+            "SELECT blocked, cycle_json FROM batch WHERE id=?", (bid,)).fetchone()
+        self.assertEqual(batch["blocked"], 1)
+        cycle = svc.current_cycle(self.conn, bid)
+        self.assertEqual(sorted(cycle), ["A", "B"])
+        # 在办笔仍可回填：先造一笔在办
+        bid2 = self.make_batch(["X", "Y"], ["X<Y", "Y<X", "X<Y"])
+        claimed = self._by_state(bid2, svc.STATE_LISTED)[0]
+        svc.claim(self.conn, bid2, claimed, "阿英")
+        svc.backfill(self.conn, bid2, claimed, "light")
+        self.assertEqual(self.states(bid2)[claimed], svc.STATE_LOCKED)
+
+
+class DenseFourteenTests(WorkflowTestBase):
+
+    def test_fourteen_samples_all_pairs_both_directions_minimal_fast(self):
+        import itertools
+        import time
+        codes = [f"S{i}" for i in range(14)]
+        lines = []
+        for a, b in itertools.combinations(codes, 2):
+            lines += [f"{a}<{b}", f"{a}<{b}", f"{b}<{a}", f"{b}<{a}"]
+        t0 = time.time()
+        bid = self.make_batch(codes, lines)
+        elapsed = time.time() - t0
+        self.assertLess(elapsed, 5)
+        listed = [cid for cid, s in self.states(bid).items()
+                  if s == svc.STATE_LISTED]
+        # 每对 2 笔正 + 2 笔反，最优按方向删一侧，最少 2*C(14,2)=182 笔
+        self.assertEqual(len(listed), 2 * 14 * 13 // 2)
+        ordering, layers = svc.get_ordering(self.conn, bid)
+        self.assertIsNotNone(ordering)
+        self.assertEqual(len(ordering), 14)
+
+
 class BlockedCycleTests(WorkflowTestBase):
 
     def test_locked_cycle_blocks_new_claims_but_claimed_can_backfill(self):

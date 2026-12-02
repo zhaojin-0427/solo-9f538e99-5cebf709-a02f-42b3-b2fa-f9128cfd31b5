@@ -11,6 +11,15 @@ from pathlib import Path
 
 DB_PATH = Path(os.environ.get("DYEHOUSE_DB", "/data/dyehouse.db"))
 
+
+def default_db_path() -> Path:
+    """按当前环境变量取数据库路径。
+
+    在调用时读取而非常量缓存，便于测试或多实例切换 DYEHOUSE_DB。
+    """
+    return Path(os.environ.get("DYEHOUSE_DB", str(DB_PATH)))
+
+
 SCHEMA = """
 PRAGMA journal_mode=WAL;
 
@@ -63,7 +72,7 @@ CREATE INDEX IF NOT EXISTS idx_event_batch ON event(batch_id);
 
 
 def get_conn(db_path: Path | str | None = None) -> sqlite3.Connection:
-    path = Path(db_path) if db_path is not None else DB_PATH
+    path = Path(db_path) if db_path is not None else default_db_path()
     path.parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(str(path))
     conn.row_factory = sqlite3.Row

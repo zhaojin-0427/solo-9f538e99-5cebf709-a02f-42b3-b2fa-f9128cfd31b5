@@ -10,9 +10,10 @@ locked  回填后锁定；排序必须遵守，且该边不允许再进重比清
 重算规则（recompute）
 ---------------------
 1. 候选池 = active + listed（claimed 完全排除，locked 作为硬约束）。
-2. 在候选池边 + 锁定边上求“笔数最少”的最小反馈弧集；锁定边不可删。
+2. 在候选池边 + 锁定边上求“记录笔数最少”的最小反馈弧集；锁定边不可删，
+   且同一方向上只要有一笔锁定，该深浅关系整体保留（不可删）。
 3. 被选中的笔 → listed，候选池其余笔 → active；claimed / locked 不动。
-4. 若锁定边自身成环：blocked=1，记下一圈冲突，停发新单
+4. 仅当锁定结论自身成环：blocked=1，记下真实冲突环，停发新单
    （listed 笔保留但禁止再领）；已 claimed 的笔仍可回填。
 """
 from __future__ import annotations
@@ -20,7 +21,7 @@ from __future__ import annotations
 import json
 import sqlite3
 
-from .solver import find_cycle, min_feedback_arcs, topo_order
+from .solver import min_feedback_arcs, topo_order
 
 STATE_ACTIVE = "active"
 STATE_LISTED = "listed"

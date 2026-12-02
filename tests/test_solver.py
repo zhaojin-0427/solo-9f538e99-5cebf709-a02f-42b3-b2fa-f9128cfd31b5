@@ -105,6 +105,48 @@ class SolverTests(unittest.TestCase):
         self.assertEqual(r["cost"], 1)
         self.assertNotIn((1, 2), r["removed"])
 
+    def test_locked_same_direction_keeps_relation_removable_elsewhere(self):
+        # 1→2 有锁定笔（还有未锁定平行笔），2→1 三笔可重比。
+        # 同向只要有一笔锁定，1→2 就不可删，只能删 2→1 的三笔。
+        nodes = [1, 2]
+        arcs = [(1, 2, 2, True, [10, 11]),   # 两笔未锁定
+                (1, 2, 1, False, []),        # 一笔锁定，同向
+                (2, 1, 3, True, [20, 21, 22])]
+        r = min_feedback_arcs(nodes, arcs)
+        self.assertTrue(r["feasible"])
+        self.assertTrue(r["exact"])
+        self.assertEqual(r["cost"], 3)
+        self.assertEqual(set(r["removed"]), {(2, 1)})
+        self.assertEqual(sorted(r["record_ids"]), [20, 21, 22])
+        self.assertNotIn((1, 2), r["removed"])
+
+    def test_locked_arc_never_listed(self):
+        # 锁定笔本身绝不出现在重比清单里；同向未锁定平行笔
+        # 在整向不可删时也无需重比。
+        nodes = [1, 2, 3]
+        arcs = [(1, 2, 1, False, []),
+                (2, 1, 1, True, [30]),
+                (2, 3, 1, True, [31]),
+                (3, 1, 1, False, [])]
+        r = min_feedback_arcs(nodes, arcs)
+        self.assertTrue(r["feasible"])
+        # 2→1 与 2→3 都必须重比（锁定 1→2、3→1 不可动）
+        self.assertEqual(r["cost"], 2)
+        self.assertEqual(sorted(r["record_ids"]), [30, 31])
+        self.assertNotIn((1, 2), r["removed"])
+
+    def test_partial_lock_parallel_arc_cycle_is_detected(self):
+        # 锁定弧 1→2、2→3、3→1 自身成环，即使 1→2 上还有可重比平行笔，
+        # 锁定关系仍无法拆开 → 必须报锁定环停发新单，而不是给空清单。
+        nodes = [1, 2, 3]
+        arcs = [(1, 2, 1, False, []),
+                (1, 2, 1, True, [9]),
+                (2, 3, 1, False, []),
+                (3, 1, 1, False, [])]
+        r = min_feedback_arcs(nodes, arcs)
+        self.assertFalse(r["feasible"])
+        self.assertEqual(r["locked_cycle"], [1, 2, 3])
+
     def test_exhaustive_random_matches_brute_force(self):
         rng = random.Random(20261202)
         for trial in range(60):

@@ -67,6 +67,45 @@ class WebTests(unittest.TestCase):
                              follow_redirects=True)
         self.assertEqual(r.status_code, 200)
 
+    def test_parallel_records_lock_flow_over_http(self):
+        # 同批 A<B 两笔、B<A 三笔；领走 A<B 并按原方向回填后，
+        # 页面应能排出 A→B 色阶，且清单不再包含 A<B。
+        r = self.client.post("/batches/new", data={
+            "name": "平行笔",
+            "codes": "A,B",
+            "comparisons": "A<B\nA<B\nB<A\nB<A\nB<A",
+        }, follow_redirects=True)
+        self.assertEqual(r.status_code, 200)
+        import sqlite3
+        conn = sqlite3.connect(os.environ["DYEHOUSE_DB"])
+        row = conn.execute(
+            "SELECT id FROM comparison WHERE state='listed' "
+            "AND lighter_id=(SELECT id FROM sample WHERE code='A') "
+            "ORDER BY id LIMIT 1").fetchone()
+        conn.close()
+        cid = row[0]
+        self.client.post(f"/batches/1/claim/{cid}",
+                         data={"worker": "阿英"}, follow_redirects=True)
+        r = self.client.post(f"/batches/1/backfill/{cid}",
+                             data={"result": "light"}, follow_redirects=True)
+        self.assertEqual(r.status_code, 200)
+        html = r.get_data(as_text=True)
+        self.assertIn("A", html)
+
+        conn = sqlite3.connect(os.environ["DYEHOUSE_DB"])
+        conn.row_factory = sqlite3.Row
+        listed = conn.execute(
+            "SELECT sl.code AS a, sd.code AS b FROM comparison c "
+            "JOIN sample sl ON sl.id=c.lighter_id "
+            "JOIN sample sd ON sd.id=c.darker_id "
+            "WHERE c.state='listed'").fetchall()
+        blocked = conn.execute(
+            "SELECT blocked FROM batch WHERE id=1").fetchone()[0]
+        conn.close()
+        self.assertEqual(blocked, 0)
+        self.assertEqual([(r["a"], r["b"]) for r in listed],
+                         [("B", "A")] * 3)
+
 
 if __name__ == "__main__":
     unittest.main()
